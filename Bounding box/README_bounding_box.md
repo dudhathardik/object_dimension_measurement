@@ -77,6 +77,20 @@ python bounding_box_final_code.py --model path/to/model.onnx
 # Adjust confidence threshold
 python bounding_box_final_code.py --model path/to/model.onnx --confidence 60.0
 
+```
+
+**While running:** press `q` to quit
+
+---
+
+## Arguments
+
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--model` | *(required)* | Path to YOLO `.onnx` model |
+| `--confidence` | `50.0` | Detection threshold (0–100) |
+
+
 ---
 
 ## What You See
