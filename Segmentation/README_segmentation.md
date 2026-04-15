@@ -44,7 +44,7 @@ corrected_height = raw_height × cos(θ_y)
 
 **Hardware**
 
-- ZED 2 or ZED 2i camera
+- ZED X camera
 - NVIDIA GPU (required for NEURAL depth mode)
 - USB 3.0
 
@@ -123,10 +123,6 @@ Each detected object gets a bounding box overlay showing:
 - Viewing angle and correction factor
 - Confidence score
 - FPS counter (top-right corner)
-
-Every 30 frames, the console prints a summary per detection showing raw vs. corrected dimensions and the standard deviation of the last 30 width measurements, useful for checking measurement stability during experiments.
-
-At the end of the session, a summary prints the total measurement count, mean width, and standard deviation across the full run.
 
 ---
 

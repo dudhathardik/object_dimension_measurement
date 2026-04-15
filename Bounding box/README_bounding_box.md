@@ -32,7 +32,7 @@ corrected_height = raw_height × cos(θ_y)
 
 **Hardware**
 
-- ZED 2 or ZED 2i camera
+- ZED X camera
 - NVIDIA GPU (required for NEURAL depth mode)
 - USB 3.0
 
@@ -77,27 +77,6 @@ python bounding_box_final_code.py --model path/to/model.onnx
 # Adjust confidence threshold
 python bounding_box_final_code.py --model path/to/model.onnx --confidence 60.0
 
-# Run without display (e.g. headless server)
-python bounding_box_final_code.py --model path/to/model.onnx --no-display
-
-# Save output to video
-python bounding_box_final_code.py --model path/to/model.onnx --save-video --output results.avi
-```
-
-**While running:** press `q` to quit, `s` to save the current frame as a PNG.
-
----
-
-## Arguments
-
-| Argument       | Default                | Description                 |
-| -------------- | ---------------------- | --------------------------- |
-| `--model`      | _(required)_           | Path to YOLO `.onnx` model  |
-| `--confidence` | `50.0`                 | Detection threshold (0–100) |
-| `--no-display` | off                    | Disable preview window      |
-| `--save-video` | off                    | Record output to video      |
-| `--output`     | `output_corrected.avi` | Output video filename       |
-
 ---
 
 ## What You See
@@ -111,8 +90,6 @@ Each detected object gets a bounding box overlay showing:
 - Confidence score
 
 Box colour: **green** = object being tracked, **orange** = tracking lost.
-
-Console prints a raw vs. corrected dimension table for every detection, including the percentage change and corrected volume.
 
 ---
 
