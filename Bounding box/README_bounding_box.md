@@ -116,14 +116,6 @@ Console prints a raw vs. corrected dimension table for every detection, includin
 
 ---
 
-## Limitations
-
-- Correction assumes objects are roughly face-on to the camera. Heavily rotated objects will still have some error.
-- Depth is not corrected — only width and height.
-- NEURAL depth mode requires a CUDA GPU. You can switch to `DEPTH_MODE.PERFORMANCE` in the source if no GPU is available, though accuracy will drop.
-
----
-
 ## References
 
 - Hartley, R., & Zisserman, A. (2004). _Multiple View Geometry in Computer Vision_. Cambridge University Press.

@@ -130,15 +130,6 @@ At the end of the session, a summary prints the total measurement count, mean wi
 
 ---
 
-## Limitations
-
-- Requires at least 10 valid depth points inside the mask to produce a measurement. Very small or distant objects may be skipped.
-- Depth is not perspective-corrected, only width and height.
-- Correction assumes objects are roughly face-on to the camera. Heavily rotated objects will still have some residual error.
-- NEURAL depth mode requires a CUDA GPU. You can change to `DEPTH_MODE.PERFORMANCE` in the source if unavailable, though accuracy will drop.
-
----
-
 ## References
 
 - Hartley, R., & Zisserman, A. (2004). _Multiple View Geometry in Computer Vision_. Cambridge University Press.
