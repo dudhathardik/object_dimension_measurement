@@ -39,22 +39,45 @@ Both scripts apply this identically, and both log the **raw and corrected values
 
 ---
 
-## Two Approaches
+## Three Approaches
 
-The measurement is implemented two different ways so they can be compared.
+The measurement is implemented three different ways so they can be compared.
 
-| | **Bounding Box** | **Segmentation** |
-|---|---|---|
-| Folder | [`Bounding box/`](./Bounding%20box) | [`Segmentation/`](./Segmentation) |
-| Model | `yolo11n.pt` (detection) | `yolo11n-seg.pt` (segmentation) |
-| Measures from | ZED SDK's fitted 3D box | 3D points inside the object mask |
-| Tracking | ZED SDK positional tracking | ByteTrack / BoT-SORT |
-| Outlier handling | Dimension validity gate (0.01–1.5 m) | MAD depth filtering |
-| Distance reported | Euclidean to centroid + Z-axis depth | Front-surface + centroid |
+| | **Bounding Box** | **Bounding Box (ONNX)** | **Segmentation** |
+|---|---|---|---|
+| Folder | [`Bounding box/`](./Bounding%20box) | [`Bounding box ONNX/`](./Bounding%20box%20ONNX) | [`Segmentation/`](./Segmentation) |
+| Status | tested | **experimental** | tested |
+| Model format | `.pt` (detection) | `.onnx` (detection) | `.pt` (segmentation) |
+| Inference runs in | Python (Ultralytics) | ZED SDK | Python (Ultralytics) |
+| Measures from | ZED SDK's fitted 3D box | ZED SDK's fitted 3D box | 3D points inside the object mask |
+| Tracking | ZED SDK positional tracking | ZED SDK positional tracking | ByteTrack / BoT-SORT |
+| Outlier handling | Dimension validity gate (0.01–1.5 m) | — | MAD depth filtering |
+| Distance reported | Euclidean to centroid + Z-axis depth | Euclidean to centroid | Front-surface + centroid |
 
-**Bounding box** is faster and simpler, since the ZED SDK does the 3D fitting. It works on the assumption that objects are box-shaped.
+**Bounding box** runs YOLO11 in Python and passes the detections to the SDK. You can use `.pt` checkpoints directly and inspect detections before the SDK sees them. It also applies a validity gate that flags implausible measurements.
+
+**Bounding box (ONNX)** gives the SDK an ONNX model and lets it handle inference itself, so no detection code runs in Python. Requires exporting the model to ONNX first. **This version is experimental** — see [Project Status](#project-status) below.
 
 **Segmentation** uses only the points genuinely on the object, so it fits irregular shapes more tightly. It costs more per frame and depends on the quality of the mask.
+
+The first two both read dimensions from the SDK's fitted 3D box and differ only in *where inference happens*. All three apply the same perspective correction.
+
+---
+
+## Project Status
+
+The **bounding-box** and **segmentation** scripts are the two approaches the thesis work is based on. Both have been run and used to collect measurements.
+
+The **ONNX version is experimental and should be treated as work in progress.** It is included because the approach is worth documenting, not because it is finished.
+
+What that means in practice:
+
+- It has **not been tested across the full range of conditions** the other two scripts have — different objects, distances, lighting and camera placements.
+- Its measurements have **not been validated against the other approaches**, so results from it should not be mixed into the same analysis without checking them first.
+- It runs at different camera settings from the other scripts (60 FPS, 50 m depth ceiling, against 30 FPS and 10 m). These have not been verified as working correctly on the camera, and the SDK may fall back silently if a setting is unsupported.
+- It has **no dimension validity gate**, unlike the Python-inference bounding-box script, so implausible measurements are logged without being flagged.
+
+**Future work.** Testing this version properly, validating its output against the other two approaches, and measuring whether SDK-side inference actually gives a throughput advantage are all still to be done. Until then, use the bounding-box or segmentation scripts for results you intend to rely on.
 
 ---
 
@@ -62,7 +85,8 @@ The measurement is implemented two different ways so they can be compared.
 
 Each folder has its own README covering that script's pipeline, arguments, camera configuration and Excel output in full:
 
-- **[`Bounding box/README_bounding_box.md`](./Bounding%20box/README_bounding_box.md)** — the bounding-box script
+- **[`Bounding box/README_bounding_box.md`](./Bounding%20box/README_bounding_box.md)** — the bounding-box script (Python inference)
+- **[`Bounding box ONNX/README_bounding_box_onnx.md`](./Bounding%20box%20ONNX/README_bounding_box_onnx.md)** — the ONNX variant (SDK inference)
 - **[`Segmentation/README_segmentation.md`](./Segmentation/README_segmentation.md)** — the segmentation (mask) script
 
 Read the one matching the approach you want to run.
@@ -121,8 +145,11 @@ Ultralytics downloads the default YOLO11 model automatically on first run.
 ## Quick Start
 
 ```bash
-# Bounding-box measurement
+# Bounding-box measurement (Python inference)
 python "Bounding box/bounding_box.py" --model yolo11n.pt
+
+# Bounding-box measurement (SDK inference, ONNX model) — experimental
+python "Bounding box ONNX/bounding_box_onnx.py" --model yolo11n.onnx
 
 # Segmentation-based measurement
 python Segmentation/segmentation.py --model yolo11n-seg.pt
@@ -168,8 +195,11 @@ If only certain objects matter for your application, train or fine-tune a YOLO11
 object_dimension_measurement/
 ├── README.md                      ← you are here
 ├── Bounding box/
-│   ├── bounding_box.py            ZED SDK 3D box + perspective correction
+│   ├── bounding_box.py            YOLO11 in Python → SDK 3D box
 │   └── README_bounding_box.md
+├── Bounding box ONNX/             (experimental — see Project Status)
+│   ├── bounding_box_onnx.py       ONNX model run by the SDK → SDK 3D box
+│   └── README_bounding_box_onnx.md
 └── Segmentation/
     ├── segmentation.py            mask → point cloud + perspective correction
     └── README_segmentation.md
