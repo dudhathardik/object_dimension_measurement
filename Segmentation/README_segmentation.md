@@ -191,6 +191,39 @@ Written to `detections_YYYYMMDD_HHMMSS.xlsx`, autosaved during the run.
 
 ---
 
+## Future Work: Polygon Masks Instead of Raster Masks
+
+The script currently takes the mask as a **raster tensor**:
+
+```python
+mask_array   = mask.data[0].cpu().numpy()
+mask_resized = cv2.resize(mask_array, target_size, interpolation=cv2.INTER_LINEAR)
+mask_bool    = mask_resized > 0.5
+```
+
+`masks.data` is kept at the model's **internal input shape** (e.g. 640 × 640) and still contains the letterbox padding YOLO adds to make the image square. Resizing it straight to the camera resolution therefore stretches it, and the mask does not land exactly on the object — which matters here, because the mask is what selects the 3D points the measurement is computed from.
+
+Ultralytics also exposes the mask as **polygon contours** through `masks.xy`, and those points are **already mapped back to the original image dimensions**. The scaling and the padding are handled for you:
+
+```python
+# Raster — internal model shape, padding included
+mask = results[0].masks.data       # (N, 640, 640) tensor
+
+# Polygon — already in original image coordinates
+polys = results[0].masks.xy        # list of (M, 2) point arrays
+```
+
+Two reasons this is worth moving to:
+
+- **The mask lands on the object exactly.** No manual rescaling step, no padding to account for, so no opportunity for the mask to drift off the object and pull background points into the measurement.
+- **It can be checked visually while testing.** The polygon can be drawn straight onto the camera image, so mask alignment is verifiable by eye during a live run — rather than surfacing later as a measurement error with no obvious cause.
+
+The measurement step needs a per-pixel boolean grid to index the point cloud (`point_cloud[mask_bool]`), so the polygon would first be filled into one — for example with `cv2.fillPoly` — before points are selected. The rest of the pipeline, MAD filtering onward, is unchanged.
+
+Making this change and comparing the resulting measurements against the current raster path is **future work**.
+
+---
+
 ## What You See
 
 Each detected object is drawn with:

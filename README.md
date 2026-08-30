@@ -81,6 +81,29 @@ What that means in practice:
 
 ---
 
+## Future Work: Polygon Masks Instead of Raster Masks
+
+The segmentation script currently takes the mask as a raster tensor from `results[0].masks.data`. That tensor is kept at the model's **internal input shape** (e.g. 640 × 640) and still contains the letterbox padding YOLO adds to make the image square. It has to be resized to the camera image before it can be used, and unless the padding is removed first the mask does not land exactly on the object.
+
+Ultralytics also exposes the mask as **polygon contours** through `results[0].masks.xy`, and those points are **already mapped back to the original image dimensions** — the scaling and padding are handled for you.
+
+```python
+# Raster — internal model shape, padding included, needs manual handling
+mask = results[0].masks.data       # (N, 640, 640) tensor
+
+# Polygon — already in original image coordinates
+polys = results[0].masks.xy        # list of (M, 2) point arrays
+```
+
+Why this is worth pursuing:
+
+- **The mask lands on the object exactly**, because no manual rescaling step is involved and there is no padding to account for.
+- **It is visible on screen during testing.** The polygon can be drawn straight onto the camera image, so mask alignment can be checked by eye while the camera is running — instead of only showing up later as an unexplained measurement error.
+
+The measurement step needs a per-pixel boolean grid to index the point cloud, so the polygon would be filled into one (for example with `cv2.fillPoly`) before selecting points. Making that change, and comparing the resulting measurements against the current raster path, is **future work**.
+
+---
+
 ## Detailed Documentation
 
 Each folder has its own README covering that script's pipeline, arguments, camera configuration and Excel output in full:
