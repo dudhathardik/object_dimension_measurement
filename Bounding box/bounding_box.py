@@ -1,9 +1,21 @@
-#!/usr/bin/env python3
 """
-ZED camera integration with YOLO object detection.
+ZED + YOLO11n Detection — Correct Architecture
+================================================
+Per-Track Excel export with MAE + STD in Summary sheet.
 
-Provides 3D bounding box measurements with perspective correction
-for objects that appear off-center in the frame.
+MAE (Mean Absolute Error / Mean Absolute Deviation):
+    MAE = mean( |xi - mean(x)| )
+    Measures average deviation from the mean measurement.
+    Lower = more stable measurements.
+
+STD (Standard Deviation):
+    STD = sqrt( mean( (xi - mean(x))² ) )
+    Another spread measure, more sensitive to large outliers.
+
+Both are computed per Track ID for:
+    Raw Width, Raw Height,
+    Corrected Width, Corrected Height,
+    Distance (Euclidean), Depth Z
 """
 
 import pyzed.sl as sl
@@ -11,511 +23,689 @@ import cv2
 import numpy as np
 import sys
 import time
+from datetime import datetime
+from ultralytics import YOLO
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# COCO class names
+# ─────────────────────────────────────────────────────────────────────────────
+COCO_CLASSES = [
+    'person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train',
+    'truck', 'boat', 'traffic light', 'fire hydrant', 'stop sign',
+    'parking meter', 'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow',
+    'elephant', 'bear', 'zebra', 'giraffe', 'backpack', 'umbrella', 'handbag',
+    'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball', 'kite',
+    'baseball bat', 'baseball glove', 'skateboard', 'surfboard',
+    'tennis racket', 'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon',
+    'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot',
+    'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant',
+    'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse', 'remote',
+    'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink',
+    'refrigerator', 'book', 'clock', 'vase', 'scissors', 'teddy bear',
+    'hair drier', 'toothbrush',
+]
+
+MAX_VALID_DIMENSION_M = 1.5
+MIN_VALID_DIMENSION_M = 0.01
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Excel column definitions
+# ─────────────────────────────────────────────────────────────────────────────
+EXCEL_COLUMNS = [
+    ("Timestamp",         "A"),
+    ("Frame",             "B"),
+    ("Detection #",       "C"),
+    ("Track ID",          "D"),
+    ("Class Name",        "E"),
+    ("Class ID",          "F"),
+    ("Confidence (%)",    "G"),
+    ("Tracking State",    "H"),
+    ("Pos X (cm)",        "I"),
+    ("Pos Y (cm)",        "J"),
+    ("Pos Z (cm)",        "K"),
+    ("Distance (cm)",     "L"),   # Euclidean sqrt(x²+y²+z²)
+    ("Depth Z (cm)",      "M"),   # Z-axis only
+    ("Raw Width (cm)",    "N"),
+    ("Raw Height (cm)",   "O"),
+    ("Raw Depth3D (cm)",  "P"),
+    ("Corr Width (cm)",   "Q"),
+    ("Corr Height (cm)",  "R"),
+    ("CF Width",          "S"),
+    ("CF Height",         "T"),
+    ("View Angle X (°)",  "U"),
+    ("View Angle Y (°)",  "V"),
+    ("Valid Dims",        "W"),
+]
+
+COL_NAMES   = [c[0] for c in EXCEL_COLUMNS]
+COL_LETTERS = [c[1] for c in EXCEL_COLUMNS]
+
+HEADER_BG = "1F3864"; HEADER_FG = "FFFFFF"
+GROUP_COLORS = {
+    "session":    "D9E1F2",
+    "identity":   "E2EFDA",
+    "position":   "FFF2CC",
+    "distance":   "FCE4D6",
+    "raw":        "F4CCCC",
+    "corrected":  "D0E4F7",
+    "correction": "EAD1DC",
+    "valid":      "F3F3F3",
+}
+COL_GROUPS = (
+    ["session"]    * 3 +
+    ["identity"]   * 5 +
+    ["position"]   * 3 +
+    ["distance"]   * 2 +
+    ["raw"]        * 3 +
+    ["corrected"]  * 2 +
+    ["correction"] * 4 +
+    ["valid"]      * 1
+)
+
+thin   = Side(border_style="thin", color="AAAAAA")
+BORDER = Border(left=thin, right=thin, top=thin, bottom=thin)
+ROW_FILLS = ["FFFFFF", "EEF2FF"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAE helper
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _mae(values: list) -> float:
+    """
+    Mean Absolute Error / Mean Absolute Deviation from the mean.
+        MAE = mean( |xi - mean(x)| )
+    Lower value = more stable, repeatable measurement.
+    """
+    if not values:
+        return 0.0
+    arr  = np.array(values, dtype=float)
+    return float(np.mean(np.abs(arr - np.mean(arr))))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Excel helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _sheet_name_for_track(track_id, class_name):
+    raw = f"ID{track_id}_{class_name}"
+    for ch in r'\/*?:[]': raw = raw.replace(ch, '')
+    return raw[:31]
+
+
+def _write_track_sheet_headers(ws, track_id, class_name):
+    group_fills = {g: PatternFill("solid", start_color=c)
+                   for g, c in GROUP_COLORS.items()}
+
+    ws.row_dimensions[1].height = 22
+    for col_idx in range(1, len(EXCEL_COLUMNS) + 1):
+        c = ws.cell(row=1, column=col_idx)
+        c.fill = PatternFill("solid", start_color="2E4057"); c.border = BORDER
+    tc = ws.cell(row=1, column=1)
+    tc.value = f"Track ID: {track_id}   |   Class: {class_name}"
+    tc.font  = Font(name="Arial", bold=True, size=11, color="FFFFFF")
+    tc.alignment = Alignment(horizontal="left", vertical="center")
+
+    ws.row_dimensions[2].height = 40
+    ws.row_dimensions[3].height = 6
+    for (name, letter), group in zip(EXCEL_COLUMNS, COL_GROUPS):
+        h = ws[f"{letter}2"]
+        h.value = name
+        h.font  = Font(name="Arial", bold=True, color=HEADER_FG, size=10)
+        h.fill  = PatternFill("solid", start_color=HEADER_BG)
+        h.alignment = Alignment(horizontal="center", vertical="center",
+                                wrap_text=True)
+        h.border = BORDER
+        b = ws[f"{letter}3"]
+        b.fill = group_fills[group]; b.border = BORDER
+
+    widths = {
+        "A": 22, "B": 8,  "C": 10,
+        "D": 10, "E": 14, "F": 9,  "G": 13, "H": 14,
+        "I": 11, "J": 11, "K": 11,
+        "L": 14, "M": 14,
+        "N": 14, "O": 15, "P": 14,
+        "Q": 15, "R": 15,
+        "S": 10, "T": 11, "U": 15, "V": 15,
+        "W": 10,
+    }
+    for col, w in widths.items():
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A4"
+
+
+def _build_row(frame_count, det_idx, det, timestamp):
+    dims = det['dimensions']
+    pos  = det['position_3d']
+    ts_val = det['tracking_state']
+    ts_str = ("OK"        if ts_val == sl.OBJECT_TRACKING_STATE.OK
+              else "SEARCHING" if ts_val == sl.OBJECT_TRACKING_STATE.SEARCHING
+              else "OFF")
+    return [
+        timestamp,
+        frame_count,
+        det_idx + 1,
+        det['id'],
+        det['class_name'],
+        det['label'],
+        round(det['confidence'], 2),
+        ts_str,
+        round(pos['x'] * 100, 4),
+        round(pos['y'] * 100, 4),
+        round(pos['z'] * 100, 4),
+        round(det['distance_euclidean'] * 100, 4),
+        round(pos['z'] * 100, 4),
+        round(dims['raw_width']               * 100, 4),
+        round(dims['raw_height']              * 100, 4),
+        round(dims['raw_depth']               * 100, 4),
+        round(dims['width']                   * 100, 4),
+        round(dims['height']                  * 100, 4),
+        round(dims['correction_factor_width'],      6),
+        round(dims['correction_factor_height'],     6),
+        round(dims['viewing_angle_x_deg'],          4),
+        round(dims['viewing_angle_y_deg'],          4),
+        "YES" if det['valid_dims'] else "NO",
+    ]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Summary sheet  — MAE + STD for W / H / Distance / Depth
+# ─────────────────────────────────────────────────────────────────────────────
+
+def add_summary_sheet(wb, all_records):
+    """
+    One row per Track ID.
+    For each key metric (Raw W, Raw H, Corr W, Corr H, Distance, Depth Z):
+        Mean  — average value
+        MAE   — mean(|xi - mean(x)|)  → measurement stability
+        STD   — std(xi)               → spread / repeatability
+    """
+    if not all_records:
+        return
+
+    ws = wb.create_sheet("Summary – MAE & STD")
+
+    # ── Column widths ─────────────────────────────────────────────────────
+    ws.column_dimensions["A"].width = 10   # Track ID
+    ws.column_dimensions["B"].width = 14   # Class Name
+    ws.column_dimensions["C"].width = 8    # Count
+
+    # Groups of 3: Mean / MAE / STD  for each metric
+    metric_cols = [
+        "D","E","F",    # Raw Width
+        "G","H","I",    # Raw Height
+        "J","K","L",    # Corr Width
+        "M","N","O",    # Corr Height
+        "P","Q","R",    # Distance (Euclidean)
+        "S","T","U",    # Depth Z
+    ]
+    for col in metric_cols:
+        ws.column_dimensions[col].width = 14
+    ws.column_dimensions["V"].width = 14   # Mean Confidence
+
+    # ── Header row ────────────────────────────────────────────────────────
+    # Colour groups for visual separation
+    METRIC_HEADER_COLORS = {
+        "raw_w":    "F4CCCC",
+        "raw_h":    "F9D8D8",
+        "corr_w":   "D0E4F7",
+        "corr_h":   "DCEcF9",
+        "dist":     "FCE4D6",
+        "depth":    "FFF2CC",
+        "conf":     "E2EFDA",
+        "id":       "D9E1F2",
+    }
+
+    headers = [
+        ("Track ID",         "id"),
+        ("Class Name",       "id"),
+        ("Count",            "id"),
+        ("Mean Raw W (cm)",  "raw_w"),
+        ("MAE  Raw W (cm)",  "raw_w"),
+        ("STD  Raw W (cm)",  "raw_w"),
+        ("Mean Raw H (cm)",  "raw_h"),
+        ("MAE  Raw H (cm)",  "raw_h"),
+        ("STD  Raw H (cm)",  "raw_h"),
+        ("Mean Corr W (cm)", "corr_w"),
+        ("MAE  Corr W (cm)", "corr_w"),
+        ("STD  Corr W (cm)", "corr_w"),
+        ("Mean Corr H (cm)", "corr_h"),
+        ("MAE  Corr H (cm)", "corr_h"),
+        ("STD  Corr H (cm)", "corr_h"),
+        ("Mean Dist (cm)",   "dist"),
+        ("MAE  Dist (cm)",   "dist"),
+        ("STD  Dist (cm)",   "dist"),
+        ("Mean Depth Z(cm)", "depth"),
+        ("MAE  Depth Z(cm)", "depth"),
+        ("STD  Depth Z(cm)", "depth"),
+        ("Mean Conf (%)",    "conf"),
+    ]
+
+    ws.row_dimensions[1].height = 44
+    for col_idx, (h_text, color_key) in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col_idx, value=h_text)
+        cell.font      = Font(name="Arial", bold=True, color=HEADER_FG, size=10)
+        cell.fill      = PatternFill("solid", start_color=HEADER_BG)
+        cell.alignment = Alignment(horizontal="center", vertical="center",
+                                   wrap_text=True)
+        cell.border    = BORDER
+
+    # ── Thin colour band under header ─────────────────────────────────────
+    ws.row_dimensions[2].height = 6
+    for col_idx, (_, color_key) in enumerate(headers, 1):
+        b = ws.cell(row=2, column=col_idx)
+        b.fill   = PatternFill("solid",
+                               start_color=METRIC_HEADER_COLORS[color_key])
+        b.border = BORDER
+
+    ws.freeze_panes = "A3"
+
+    # ── Data rows — one per Track ID ──────────────────────────────────────
+    from collections import defaultdict
+    groups = defaultdict(list)
+    for r in all_records:
+        groups[r['track_id']].append(r)
+
+    for row_idx, (tid, recs) in enumerate(sorted(groups.items()), 3):
+        raw_w  = [r['raw_width']  for r in recs]
+        raw_h  = [r['raw_height'] for r in recs]
+        corr_w = [r['corr_width'] for r in recs]
+        corr_h = [r['corr_height']for r in recs]
+        dist   = [r['distance']   for r in recs]
+        depth  = [r['depth_z']    for r in recs]
+        conf   = [r['confidence'] for r in recs]
+
+        row_data = [
+            tid,
+            recs[0]['class_name'],
+            len(recs),
+            round(np.mean(raw_w), 3),
+            round(_mae(raw_w),    3),
+            round(np.std(raw_w),  3),
+            round(np.mean(raw_h), 3),
+            round(_mae(raw_h),    3),
+            round(np.std(raw_h),  3),
+            round(np.mean(corr_w), 3),
+            round(_mae(corr_w),    3),
+            round(np.std(corr_w),  3),
+            round(np.mean(corr_h), 3),
+            round(_mae(corr_h),    3),
+            round(np.std(corr_h),  3),
+            round(np.mean(dist), 3),
+            round(_mae(dist),    3),
+            round(np.std(dist),  3),
+            round(np.mean(depth), 3),
+            round(_mae(depth),    3),
+            round(np.std(depth),  3),
+            round(np.mean(conf), 2),
+        ]
+
+        alt_fill = "EEF2FF" if row_idx % 2 == 0 else "FFFFFF"
+        for col_idx, val in enumerate(row_data, 1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=val)
+            cell.font      = Font(name="Arial", size=9)
+            cell.fill      = PatternFill("solid", start_color=alt_fill)
+            cell.alignment = Alignment(horizontal="center")
+            cell.border    = BORDER
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main detector class
+# ─────────────────────────────────────────────────────────────────────────────
 
 class ZEDYOLODetector:
-    def __init__(self, onnx_model_path, confidence_threshold=0.5):
-        """
-        Initialize ZED camera with native YOLO object detection
-        
-        Args:
-            onnx_model_path: Path to YOLO ONNX model file
-            confidence_threshold: Detection confidence threshold (0-100)
-        """
-        self.zed = sl.Camera()
-        self.confidence_threshold = confidence_threshold
-        
-        # COCO dataset class names (80 classes)
-        self.class_names = [
-            'person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat',
-            'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'bench', 'bird', 'cat',
-            'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'backpack',
-            'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball',
-            'kite', 'baseball bat', 'baseball glove', 'skateboard', 'surfboard', 'tennis racket',
-            'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple',
-            'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'chair',
-            'couch', 'potted plant', 'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse',
-            'remote', 'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator',
-            'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush'
-        ]
-        
-        # Camera configuration
+    def __init__(self, yolo_model_path, confidence_threshold=0.5, save_every=100):
+        self.conf_threshold = confidence_threshold
+        self.save_every     = save_every
+
+        print(f"Loading YOLO model: {yolo_model_path}")
+        self.yolo = YOLO(yolo_model_path)
+        print("YOLO model loaded")
+
+        self.zed   = sl.Camera()
         init_params = sl.InitParameters()
-        init_params.camera_resolution = sl.RESOLUTION.HD1080
-        init_params.camera_fps = 60
-        init_params.depth_mode = sl.DEPTH_MODE.NEURAL
-        init_params.coordinate_units = sl.UNIT.METER
-        init_params.depth_maximum_distance = 10.0
-        init_params.coordinate_system = sl.COORDINATE_SYSTEM.RIGHT_HANDED_Y_UP
-        
-        # Open camera
+        init_params.camera_resolution          = sl.RESOLUTION.HD1080
+        init_params.camera_fps                 = 30
+        init_params.depth_mode                 = sl.DEPTH_MODE.NEURAL
+        init_params.coordinate_units           = sl.UNIT.METER
+        init_params.coordinate_system          = sl.COORDINATE_SYSTEM.RIGHT_HANDED_Y_UP
+        init_params.depth_minimum_distance     = 0.2
+        init_params.depth_maximum_distance     = 10.0
+        init_params.camera_disable_self_calib  = True   # factory cal only
+
         status = self.zed.open(init_params)
         if status != sl.ERROR_CODE.SUCCESS:
-            print(f"Camera Open: {status}")
-            sys.exit(1)
-            
-        
-        # Enable Positional Tracking
-        tracking_params = sl.PositionalTrackingParameters()
-        tracking_params.set_as_static = False
-        
-        status = self.zed.enable_positional_tracking(tracking_params)
-        if status != sl.ERROR_CODE.SUCCESS:
-            print(f"Warning: Positional Tracking Enable: {status}")
-            print("Continuing without tracking...")
-        else:
-            print("Positional Tracking enabled successfully")
-        
-        # Object Detection configuration
+            print(f"Camera Open failed: {status}"); sys.exit(1)
+
+        cam_info = self.zed.get_camera_information()
+        print(f"ZED opened  |  {cam_info.camera_model}  "
+              f"{cam_info.camera_configuration.resolution}")
+        print("✓ Factory calibration (self-calib disabled)")
+        calib = cam_info.camera_configuration.calibration_parameters
+        print(f"  fx={calib.left_cam.fx:.2f}  fy={calib.left_cam.fy:.2f}  "
+              f"cx={calib.left_cam.cx:.2f}  cy={calib.left_cam.cy:.2f}")
+
+        tp = sl.PositionalTrackingParameters()
+        tp.set_as_static = False
+        st = self.zed.enable_positional_tracking(tp)
+        print("Positional tracking: " +
+              ("OK" if st == sl.ERROR_CODE.SUCCESS else f"FAILED ({st})"))
+
         obj_param = sl.ObjectDetectionParameters()
-        obj_param.enable_tracking = True
+        obj_param.detection_model     = sl.OBJECT_DETECTION_MODEL.CUSTOM_BOX_OBJECTS
+        obj_param.enable_tracking     = True
         obj_param.enable_segmentation = False
-        obj_param.detection_model = sl.OBJECT_DETECTION_MODEL.CUSTOM_YOLOLIKE_BOX_OBJECTS
-        obj_param.custom_onnx_file = onnx_model_path
-        
-        # Runtime parameters
-        obj_runtime_param = sl.ObjectDetectionRuntimeParameters()
-        obj_runtime_param.detection_confidence_threshold = confidence_threshold
-        obj_runtime_param.object_class_filter = []
-        
-        # Enable Object Detection module
         status = self.zed.enable_object_detection(obj_param)
         if status != sl.ERROR_CODE.SUCCESS:
-            print(f"Object Detection Enable: {status}")
-            self.zed.close()
-            sys.exit(1)
-            
-        
-        # Runtime parameters for detection
-        self.obj_runtime_param = obj_runtime_param
-        
-        # Prepare data containers
-        self.image = sl.Mat()
-        self.depth = sl.Mat()
-        self.point_cloud = sl.Mat()
-        self.objects = sl.Objects()
-        
-        # For visualization
-        self.image_cv = None
-        
-        # FPS tracking
-        self.fps = 0.0
-        self.frame_time_history = []
-        self.max_history = 30
-        
-    def correct_perspective_distortion(self, dimensions, position):
-        """
-        Correct perspective distortion for off-center objects.
+            print(f"OD enable failed: {status}"); self.zed.close(); sys.exit(1)
+        print("✓ CUSTOM_BOX_OBJECTS enabled")
 
-        Axis-aligned bounding boxes inflate when an object is viewed at an angle.
-        This applies a cosine correction based on the horizontal and vertical
-        viewing angles from the optical axis.
+        self.obj_runtime_param = sl.ObjectDetectionRuntimeParameters()
+        self.obj_runtime_param.detection_confidence_threshold = 1
 
-        Args:
-            dimensions: dict with keys 'width', 'height', 'depth' (metres)
-            position:   object 3D position [x, y, z] in camera frame (metres)
+        self.image      = sl.Mat()
+        self.objects    = sl.Objects()
+        self.image_cv   = None
+        self.fps        = 0.0
+        self._ftimes    = []
 
-        Returns:
-            dict with corrected 'width', 'height', 'depth', raw values,
-            correction factors, viewing angles, and volume.
-        """
-        x, y, z = position[0], position[1], position[2]
-        
-        # Calculate viewing angles from optical axis
-        # θ_x: horizontal angle (X-Z plane)
-        # θ_y: vertical angle (Y-Z plane)
-        theta_x = np.arctan2(abs(x), abs(z))  # Angle in radians
-        theta_y = np.arctan2(abs(y), abs(z))
-        
-        # Correction factors using cosine of viewing angle
-        # As object moves off-center, viewing angle increases, cos decreases
-        correction_factor_width = np.cos(theta_x)
-        correction_factor_height = np.cos(theta_y)
-        
-        # Apply corrections
-        raw_width = dimensions['width']
-        raw_height = dimensions['height']
-        raw_depth = dimensions['depth']
-        
-        corrected_width = raw_width * correction_factor_width
-        corrected_height = raw_height * correction_factor_height
-        # Depth is less affected by off-center position, but can apply similar logic
-        corrected_depth = raw_depth  # Keep depth as-is for now
-        
+        self.wb              = None
+        self.track_sheets    = {}
+        self.track_row_count = {}
+        self.all_records     = []
+        self.excel_filename  = ""
+
+    def _correct_perspective(self, raw_w, raw_h, raw_d, px, py, pz):
+        z = abs(pz) if abs(pz) > 1e-6 else 1e-6
+        tx = np.arctan2(abs(px), z);  ty = np.arctan2(abs(py), z)
+        cfw = np.cos(tx);              cfh = np.cos(ty)
         return {
-            # Raw measurements (uncorrected)
-            'raw_width': raw_width,
-            'raw_height': raw_height,
-            'raw_depth': raw_depth,
-            
-            # Corrected measurements
-            'width': corrected_width,
-            'height': corrected_height,
-            'depth': corrected_depth,
-            
-            # Correction factors (for debugging/validation)
-            'correction_factor_width': correction_factor_width,
-            'correction_factor_height': correction_factor_height,
-            
-            # Viewing angles (in degrees, for debugging)
-            'viewing_angle_x_deg': np.degrees(theta_x),
-            'viewing_angle_y_deg': np.degrees(theta_y),
-            
-            # Volume (using corrected dimensions)
-            'volume': corrected_width * corrected_height * corrected_depth
+            'raw_width':  raw_w, 'raw_height': raw_h, 'raw_depth': raw_d,
+            'width':  raw_w * cfw, 'height': raw_h * cfh, 'depth': raw_d,
+            'correction_factor_width':  cfw, 'correction_factor_height': cfh,
+            'viewing_angle_x_deg': np.degrees(tx),
+            'viewing_angle_y_deg': np.degrees(ty),
         }
-    
-    def get_object_dimensions(self, obj):
-        """
-        Calculate 3D dimensions of detected object (RAW from ZED SDK)
-        
-        Args:
-            obj: Detected object from ZED SDK
-            
-        Returns:
-            dict: Dictionary containing width, height, depth in meters
-        """
-        dimensions = obj.dimensions
-        
-        return {
-            'width': dimensions[0],   # X dimension in meters
-            'height': dimensions[1],  # Y dimension in meters
-            'depth': dimensions[2],   # Z dimension in meters
-            'volume': dimensions[0] * dimensions[1] * dimensions[2]
-        }
-    
-    def get_object_distance(self, obj):
-        """
-        Get distance from camera to object center
-        
-        Args:
-            obj: Detected object from ZED SDK
-            
-        Returns:
-            float: Distance in meters
-        """
-        position = obj.position
-        distance = np.sqrt(position[0]**2 + position[1]**2 + position[2]**2)
-        return distance
-    
+
+    def _is_valid_dim(self, v):
+        return np.isfinite(v) and MIN_VALID_DIMENSION_M <= v <= MAX_VALID_DIMENSION_M
+
+    def _run_yolo_and_ingest(self, img_bgr):
+        results    = self.yolo(img_bgr, conf=self.conf_threshold, verbose=False)
+        objects_in = []
+        if results and results[0].boxes is not None:
+            for box in results[0].boxes:
+                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(float)
+                tmp = sl.CustomBoxObjectData()
+                tmp.unique_object_id = sl.generate_unique_id()
+                tmp.probability      = float(box.conf[0])
+                tmp.label            = int(box.cls[0])
+                tmp.bounding_box_2d  = np.array(
+                    [[x1,y1],[x2,y1],[x2,y2],[x1,y2]], dtype=np.uint32)
+                tmp.is_grounded = False
+                objects_in.append(tmp)
+        self.zed.ingest_custom_box_objects(objects_in)
+
     def process_frame(self):
-        """
-        Capture and process a single frame with perspective correction
-        
-        Returns:
-            tuple: (success, detections_info)
-        """
-        runtime_params = sl.RuntimeParameters()
-        runtime_params.confidence_threshold = 50
-        
-        if self.zed.grab(runtime_params) == sl.ERROR_CODE.SUCCESS:
-            # Retrieve image, depth, and point cloud
-            self.zed.retrieve_image(self.image, sl.VIEW.LEFT)
-            self.zed.retrieve_measure(self.depth, sl.MEASURE.DEPTH)
-            self.zed.retrieve_measure(self.point_cloud, sl.MEASURE.XYZRGBA)
-            
-            # Retrieve detected objects
-            self.zed.retrieve_objects(self.objects, self.obj_runtime_param)
-            
-            # Convert image for OpenCV display
-            self.image_cv = self.image.get_data()
-            
-            # Process detections
-            detections_info = []
-            
-            if self.objects.is_new:
-                obj_array = self.objects.object_list
-                print(f"\nDetected {len(obj_array)} objects")
-                
-                for obj in obj_array:
-                    # Get object information
-                    label = obj.raw_label
-                    confidence = obj.confidence
-                    tracking_id = obj.id
-                    tracking_state = obj.tracking_state
-                    
-                    # Get 3D position
-                    position = obj.position
-                    
-                    # Get RAW dimensions (uncorrected)
-                    raw_dimensions = self.get_object_dimensions(obj)
-                    
-                    # Apply perspective correction
-                    corrected_dimensions = self.correct_perspective_distortion(
-                        raw_dimensions, position
-                    )
-                    
-                    # Get distance
-                    distance = self.get_object_distance(obj)
-                    
-                    # Get 2D bounding box for visualization
-                    bounding_box_2d = obj.bounding_box_2d
-                    
-                    detection_info = {
-                        'id': tracking_id,
-                        'label': label,
-                        'confidence': confidence,
-                        'tracking_state': tracking_state,
-                        'position_3d': {
-                            'x': position[0],
-                            'y': position[1],
-                            'z': position[2]
-                        },
-                        'dimensions': corrected_dimensions,  # Now includes both raw and corrected
-                        'distance': distance,
-                        'bbox_2d': bounding_box_2d
-                    }
-                    
-                    detections_info.append(detection_info)
-                    
-                    # Get class name
-                    class_name = self.class_names[label] if 0 <= label < len(self.class_names) else f"Class_{label}"
-                    
-                    # Print detailed information with comparison
-                    print(f"\n{'='*60}")
-                    print(f"Object ID: {tracking_id} | Class: {class_name} (ID: {label})")
-                    print(f"Confidence: {confidence:.2f}% | Tracking: {tracking_state}")
-                    print(f"{'='*60}")
-                    
-                    # Position information
-                    print(f"3D Position (X, Y, Z): ({position[0]*100:.1f}, {position[1]*100:.1f}, {position[2]*100:.1f}) cm")
-                    print(f"Distance from camera: {distance*100:.2f} cm")
-                    
-                    # Viewing angles
-                    print(f"\nViewing Angles:")
-                    print(f"  Horizontal (X-axis): {corrected_dimensions['viewing_angle_x_deg']:.2f}°")
-                    print(f"  Vertical (Y-axis):   {corrected_dimensions['viewing_angle_y_deg']:.2f}°")
-                    
-                    # Correction factors
-                    print(f"\nCorrection Factors:")
-                    print(f"  Width correction:  {corrected_dimensions['correction_factor_width']:.4f}")
-                    print(f"  Height correction: {corrected_dimensions['correction_factor_height']:.4f}")
-                    
-                    # Dimension comparison (RAW vs CORRECTED)
-                    print(f"\n{'Dimension':<12} {'Raw (cm)':<12} {'Corrected (cm)':<15} {'Change':<10}")
-                    print(f"{'-'*55}")
-                    
-                    raw_w = corrected_dimensions['raw_width'] * 100
-                    corr_w = corrected_dimensions['width'] * 100
-                    change_w = ((corr_w - raw_w) / raw_w * 100) if raw_w > 0 else 0
-                    print(f"{'Width':<12} {raw_w:<12.3f} {corr_w:<15.3f} {change_w:+.1f}%")
-                    
-                    raw_h = corrected_dimensions['raw_height'] * 100
-                    corr_h = corrected_dimensions['height'] * 100
-                    change_h = ((corr_h - raw_h) / raw_h * 100) if raw_h > 0 else 0
-                    print(f"{'Height':<12} {raw_h:<12.3f} {corr_h:<15.3f} {change_h:+.1f}%")
-                    
-                    raw_d = corrected_dimensions['raw_depth'] * 100
-                    corr_d = corrected_dimensions['depth'] * 100
-                    print(f"{'Depth':<12} {raw_d:<12.3f} {corr_d:<15.3f} (unchanged)")
-                    
-                    print(f"\nCorrected Volume: {corrected_dimensions['volume']*1e6:.2f} cm³")
-                
-            return True, detections_info
-        
-        return False, []
-    
-    def update_fps(self, frame_time):
-        """Update FPS calculation using rolling average"""
-        self.frame_time_history.append(frame_time)
-        
-        if len(self.frame_time_history) > self.max_history:
-            self.frame_time_history.pop(0)
-        
-        if len(self.frame_time_history) > 0:
-            avg_time = sum(self.frame_time_history) / len(self.frame_time_history)
-            self.fps = 1.0 / avg_time if avg_time > 0 else 0.0
-    
-    def visualize_detections(self, detections_info):
-        """
-        Draw detections on image with CORRECTED 3D information
-        
-        Args:
-            detections_info: List of detection dictionaries
-        """
-        if self.image_cv is None:
-            return None
-        
+        rt = sl.RuntimeParameters()
+        rt.confidence_threshold         = 50
+        rt.texture_confidence_threshold = 100
+        if self.zed.grab(rt) != sl.ERROR_CODE.SUCCESS:
+            return False, []
+
+        self.zed.retrieve_image(self.image, sl.VIEW.LEFT)
+        self.image_cv = self.image.get_data()[:, :, :3]
+        self._run_yolo_and_ingest(self.image_cv)
+        self.zed.retrieve_objects(self.objects, self.obj_runtime_param)
+
+        detections_info = []
+        if self.objects.is_new:
+            for obj in self.objects.object_list:
+                cls_id     = obj.raw_label
+                class_name = (COCO_CLASSES[cls_id]
+                              if 0 <= cls_id < len(COCO_CLASSES)
+                              else f"class_{cls_id}")
+                pos   = obj.position
+                px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+                dist  = float(np.sqrt(px**2 + py**2 + pz**2))
+                rd    = obj.dimensions
+                rw, rh, rd3 = float(rd[0]), float(rd[1]), float(rd[2])
+                valid = self._is_valid_dim(rw) and self._is_valid_dim(rh)
+                dims  = self._correct_perspective(rw, rh, rd3, px, py, pz)
+                det   = {
+                    'id':                 obj.id,
+                    'label':              cls_id,
+                    'class_name':         class_name,
+                    'confidence':         obj.confidence,
+                    'tracking_state':     obj.tracking_state,
+                    'position_3d':        {'x': px, 'y': py, 'z': pz},
+                    'distance_euclidean': dist,
+                    'dimensions':         dims,
+                    'valid_dims':         valid,
+                    'bbox_2d':            obj.bounding_box_2d,
+                }
+                detections_info.append(det)
+                flag = "✓" if valid else "⚠ BAD"
+                print(f"  [{obj.id}] {class_name} "
+                      f"dist={dist*100:.1f}cm "
+                      f"W={rw*100:.1f} H={rh*100:.1f} D={rd3*100:.1f}cm {flag}")
+        return True, detections_info
+
+    def _update_fps(self, dt):
+        self._ftimes.append(dt)
+        if len(self._ftimes) > 30: self._ftimes.pop(0)
+        avg = sum(self._ftimes) / len(self._ftimes)
+        self.fps = 1.0 / avg if avg > 0 else 0.0
+
+    def _draw(self, detections_info):
+        if self.image_cv is None: return None
         img = self.image_cv.copy()
-        
         for det in detections_info:
-            bbox = det['bbox_2d']
-            
-            # Draw 2D bounding box
-            pt1 = (int(bbox[0][0]), int(bbox[0][1]))
-            pt2 = (int(bbox[2][0]), int(bbox[2][1]))
-            
-            # Color based on tracking state
-            if det['tracking_state'] == sl.OBJECT_TRACKING_STATE.OK:
-                color = (0, 255, 0)  # Green
-            else:
-                color = (0, 165, 255)  # Orange
-            
+            bbox  = det['bbox_2d']
+            pt1   = (int(bbox[0][0]), int(bbox[0][1]))
+            pt2   = (int(bbox[2][0]), int(bbox[2][1]))
+            color = ((0,255,0) if det['tracking_state'] == sl.OBJECT_TRACKING_STATE.OK
+                     else (0,165,255))
             cv2.rectangle(img, pt1, pt2, color, 2)
-            
-            # Get class name
-            label_id = det['label']
-            class_name = self.class_names[label_id] if 0 <= label_id < len(self.class_names) else f"Class_{label_id}"
-            
-            # Prepare text with CORRECTED dimensions
-            dims = det['dimensions']
-            pos = det['position_3d']
-            
-            # Show both raw and corrected (corrected is primary)
+            dims = det['dimensions']; pos = det['position_3d']
+            flag = "" if det['valid_dims'] else " [BAD]"
             texts = [
-                f"ID:{det['id']} {class_name}",
-                f"Width: {dims['width']*100:.2f}cm (raw:{dims['raw_width']*100:.2f})",
-                f"Height: {dims['height']*100:.2f}cm (raw:{dims['raw_height']*100:.2f})", 
-                f"Depth: {dims['depth']*100:.2f}cm",
-                f"Distance: {det['distance']*100:.1f}cm",
+                f"ID:{det['id']} {det['class_name']}{flag}",
+                f"Width:  {dims['width']*100:.2f}cm (raw:{dims['raw_width']*100:.2f})",
+                f"Height: {dims['height']*100:.2f}cm (raw:{dims['raw_height']*100:.2f})",
+                f"Depth:  {dims['depth']*100:.2f}cm",
+                f"Distance: {det['distance_euclidean']*100:.1f}cm",
                 f"Pos: X:{pos['x']*100:.1f} Y:{pos['y']*100:.1f} Z:{pos['z']*100:.1f}cm",
-                f"View angle: {dims['viewing_angle_x_deg']:.1f}° / {dims['viewing_angle_y_deg']:.1f}°",
-                f"Conf: {det['confidence']:.1f}%"
+                f"View: {dims['viewing_angle_x_deg']:.1f}/{dims['viewing_angle_y_deg']:.1f}",
+                f"Conf: {det['confidence']:.1f}%",
             ]
-            
-            # Draw text with background
-            y_offset = pt1[1] - 10
-            
+            y_off = pt1[1] - 10
             for i, text in enumerate(texts):
-                y_pos = y_offset - (i * 20)
-                if y_pos < 20:
-                    y_pos = pt1[1] + 20 + (i * 20)
-                
-                # Text background
-                (text_width, text_height), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-                cv2.rectangle(img, 
-                            (pt1[0], y_pos - text_height - 2),
-                            (pt1[0] + text_width + 4, y_pos + 2),
-                            (0, 0, 0), -1)
-                
-                # Text
-                cv2.putText(img, text, (pt1[0] + 2, y_pos), 
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
-        
+                yp = y_off - i * 20
+                if yp < 20: yp = pt1[1] + 20 + i * 20
+                (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+                cv2.rectangle(img,(pt1[0],yp-th-2),(pt1[0]+tw+4,yp+2),(0,0,0),-1)
+                cv2.putText(img, text, (pt1[0]+2, yp),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
         return img
-    
-    def run(self, display=True, save_video=False, output_path="output.avi"):
-        """
-        Main processing loop
-        
-        Args:
-            display: Show visualization window
-            save_video: Save output to video file
-            output_path: Path for output video
-        """
-        video_writer = None
-        
-        if save_video and self.image_cv is not None:
-            fourcc = cv2.VideoWriter_fourcc(*'XVID')
-            fps = self.zed.get_camera_information().camera_configuration.fps
-            frame_size = (self.image_cv.shape[1], self.image_cv.shape[0])
-            video_writer = cv2.VideoWriter(output_path, fourcc, fps, frame_size)
-        
-        print("\n" + "="*60)
-        print("ZED YOLO 3D Detection with Perspective Correction")
-        print("="*60)
-        print("Press 'q' to quit, 's' to save current frame")
-        print("="*60 + "\n")
-        
+
+    def _get_or_create_sheet(self, track_id, class_name):
+        if track_id not in self.track_sheets:
+            name = _sheet_name_for_track(track_id, class_name)
+            base = name; suf = 2
+            while name in [s.title for s in self.wb.worksheets]:
+                name = f"{base[:28]}_{suf}"; suf += 1
+            ws = self.wb.create_sheet(title=name)
+            _write_track_sheet_headers(ws, track_id, class_name)
+            self.track_sheets[track_id]    = ws
+            self.track_row_count[track_id] = 0
+            print(f"  [Excel] New sheet: '{name}'")
+        return self.track_sheets[track_id]
+
+    def _log(self, frame_count, detections, timestamp):
+        for det_idx, det in enumerate(detections):
+            tid = det['id']; cls = det['class_name']
+            ws  = self._get_or_create_sheet(tid, cls)
+            row = _build_row(frame_count, det_idx, det, timestamp)
+            rc  = self.track_row_count[tid]
+            fill = PatternFill("solid", start_color=ROW_FILLS[rc % 2])
+            er   = ws.max_row + 1
+            for ci, val in enumerate(row, 1):
+                c = ws.cell(row=er, column=ci, value=val)
+                c.font = Font(name="Arial", size=9); c.fill = fill
+                c.alignment = Alignment(horizontal="center", vertical="center")
+                c.border = BORDER
+            self.track_row_count[tid] += 1
+
+            dims = det['dimensions']; pos = det['position_3d']
+            self.all_records.append({
+                'track_id':   tid,
+                'class_name': cls,
+                'raw_width':  dims['raw_width']  * 100,
+                'raw_height': dims['raw_height'] * 100,
+                'corr_width': dims['width']      * 100,
+                'corr_height':dims['height']     * 100,
+                'distance':   det['distance_euclidean'] * 100,
+                'depth_z':    pos['z']           * 100,
+                'confidence': det['confidence'],
+            })
+
+    def _finalize_excel(self, session_start, frame_count, args_dict):
+        print(f"\nSaving {self.excel_filename} ...")
+        add_summary_sheet(self.wb, self.all_records)
+
+        ws_info = self.wb.create_sheet("Session Info", 0)
+        ws_info.column_dimensions["A"].width = 30
+        ws_info.column_dimensions["B"].width = 42
+        info = [
+            ("Session Start",        session_start.strftime('%Y-%m-%d %H:%M:%S')),
+            ("Session End",          datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
+            ("YOLO Model",           args_dict.get('model', '')),
+            ("Confidence Threshold", args_dict.get('confidence', '')),
+            ("Calibration",          "Factory only (self-calib disabled)"),
+            ("Depth Min / Max",      "0.2 m / 10.0 m"),
+            ("Total Frames",         frame_count),
+            ("Total Detections",     len(self.all_records)),
+            ("Unique Track IDs",     len(self.track_sheets)),
+            ("Track IDs",            ", ".join(str(k) for k in sorted(self.track_sheets))),
+            ("Summary sheet note",   "MAE = mean(|xi - mean(x)|)  STD = std(xi)"),
+        ]
+        for r, (k, v) in enumerate(info, 1):
+            ws_info.cell(row=r, column=1, value=k).font = Font(name="Arial", bold=True, size=10)
+            ws_info.cell(row=r, column=2, value=v).font = Font(name="Arial", size=10)
+
+        if "Sheet" in self.wb.sheetnames:
+            del self.wb["Sheet"]
+
+        self.wb.save(self.excel_filename)
+        print(f"✓ Saved: {self.excel_filename}")
+        print(f"  Sheets : {', '.join(s.title for s in self.wb.worksheets)}")
+        print(f"  Rows   : {len(self.all_records)}")
+
+    def run(self, display=True, save_video=False, output_path="output.avi",
+            args_dict=None):
+        if args_dict is None: args_dict = {}
+        video_writer  = None
+        session_start = datetime.now()
+
+        self.excel_filename = f"zed_detections_{session_start.strftime('%Y%m%d_%H%M%S')}.xlsx"
+        self.wb = openpyxl.Workbook()
+
+        print("\n" + "="*65)
+        print("ZED + YOLO11n  |  CUSTOM_BOX_OBJECTS  |  Per-Track Excel + MAE/STD")
+        print("="*65)
+        print(f"Excel: {self.excel_filename}")
+        print("Press 'q' to quit | 's' to snapshot\n")
+
         frame_count = 0
-        
         try:
             while True:
-                frame_start_time = time.time()
-                
-                success, detections = self.process_frame()
-                
-                if not success:
-                    continue
-                
+                t0 = time.time()
+                ok, detections = self.process_frame()
+                if not ok: continue
+
                 frame_count += 1
-                
-                frame_end_time = time.time()
-                frame_time = frame_end_time - frame_start_time
-                
-                self.update_fps(frame_time)
-                
+                self._update_fps(time.time() - t0)
+
+                ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+                self._log(frame_count, detections, ts)
+
+                if self.save_every > 0 and frame_count % self.save_every == 0:
+                    self.wb.save(self.excel_filename)
+                    print(f"  [Excel] Auto-saved frame {frame_count}")
+
                 if display or save_video:
-                    vis_img = self.visualize_detections(detections)
-                    
-                    if vis_img is not None:
-                        # Display FPS
-                        fps_text = f"FPS: {self.fps:.1f}"
-                        (text_width, text_height), _ = cv2.getTextSize(fps_text, cv2.FONT_HERSHEY_SIMPLEX, 1, 2)
-                        
-                        x_pos = vis_img.shape[1] - text_width - 20
-                        y_pos = 40
-                        
-                        cv2.rectangle(vis_img,
-                                    (x_pos - 5, y_pos - text_height - 5),
-                                    (x_pos + text_width + 5, y_pos + 5),
-                                    (0, 0, 0), -1)
-                        
-                        cv2.putText(vis_img, fps_text, (x_pos, y_pos),
-                                   cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-                                           
-                        
+                    vis = self._draw(detections)
+                    if vis is not None:
+                        fps_txt = f"FPS:{self.fps:.1f}"
+                        (tw, th), _ = cv2.getTextSize(
+                            fps_txt, cv2.FONT_HERSHEY_SIMPLEX, 1, 2)
+                        xp = vis.shape[1] - tw - 20
+                        cv2.rectangle(vis,(xp-5,35-th-5),(xp+tw+5,45),(0,0,0),-1)
+                        cv2.putText(vis, fps_txt, (xp,40),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,0), 2)
+                        cv2.putText(vis, "ZED+YOLO11n", (20,40),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
                         if display:
-                            cv2.imshow("ZED YOLO 3D Detection (Perspective Corrected)", vis_img)
-                        
-                        if save_video and video_writer is not None:
-                            video_writer.write(vis_img)
-                    
+                            cv2.imshow("ZED + YOLO11n", vis)
+                        if save_video:
+                            if video_writer is None:
+                                fourcc = cv2.VideoWriter_fourcc(*'XVID')
+                                fps_c  = (self.zed.get_camera_information()
+                                         .camera_configuration.fps)
+                                video_writer = cv2.VideoWriter(
+                                    output_path, fourcc, fps_c,
+                                    (vis.shape[1], vis.shape[0]))
+                            video_writer.write(vis)
+
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord('q'):
-                        print("Quit requested")
-                        break
+                        print("Quit"); break
                     elif key == ord('s'):
-                        filename = f"detection_frame_{frame_count}.png"
-                        if vis_img is not None:
-                            cv2.imwrite(filename, vis_img)
-                            print(f"Saved frame to {filename}")
-                
-        except KeyboardInterrupt:
-            print("\nInterrupted by user")
-        
-        finally:
-            if video_writer is not None:
-                video_writer.release()
-            cv2.destroyAllWindows()
-            self.close()
-    
-    def close(self):
-        """Clean up resources"""
-        self.zed.disable_object_detection()
-        self.zed.close()
-        print("ZED Camera closed")
+                        fname = f"snap_{frame_count}.png"
+                        cv2.imwrite(fname, vis)
+                        print(f"Snapshot: {fname}")
 
+        except KeyboardInterrupt:
+            print("\nInterrupted")
+        finally:
+            if video_writer: video_writer.release()
+            cv2.destroyAllWindows()
+            self._finalize_excel(session_start, frame_count, args_dict)
+            self.zed.disable_object_detection()
+            self.zed.close()
+            print("Camera closed")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────────────────────────────────────
 
 def main():
-    """Main entry point"""
     import argparse
-    
-    parser = argparse.ArgumentParser(
-        description='ZED YOLO 3D Object Detection with Perspective Distortion Correction'
+    p = argparse.ArgumentParser(description='ZED + YOLO11n — Per-Track Excel + MAE/STD')
+    p.add_argument('--model',      default='yolo11n.pt')
+    p.add_argument('--confidence', type=float, default=0.45)
+    p.add_argument('--no-display', action='store_true')
+    p.add_argument('--save-video', action='store_true')
+    p.add_argument('--output',     default='output.avi')
+    p.add_argument('--save-every', type=int, default=100)
+    args = p.parse_args()
+
+    det = ZEDYOLODetector(
+        yolo_model_path=args.model,
+        confidence_threshold=args.confidence,
+        save_every=args.save_every,
     )
-    parser.add_argument('--model', type=str, required=True,
-                       help='Path to YOLO ONNX model file')
-    parser.add_argument('--confidence', type=float, default=50.0,
-                       help='Detection confidence threshold (0-100)')
-    parser.add_argument('--no-display', action='store_true',
-                       help='Run without display window')
-    parser.add_argument('--save-video', action='store_true',
-                       help='Save output to video file')
-    parser.add_argument('--output', type=str, default='output_corrected.avi',
-                       help='Output video path')
-    
-    args = parser.parse_args()
-    
-    detector = ZEDYOLODetector(
-        onnx_model_path=args.model,
-        confidence_threshold=args.confidence
-    )
-    
-    detector.run(
+    det.run(
         display=not args.no_display,
         save_video=args.save_video,
-        output_path=args.output
+        output_path=args.output,
+        args_dict=vars(args),
     )
 
 
