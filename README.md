@@ -1,8 +1,8 @@
-# Object Dimension Measurement with a ZED Stereo Camera
+# Accurate 3D Object Measurement Through Instance Segmentation and Stereo Depth Sensing for Robotics Applications
 
-Real-time measurement of object **width, height, depth and distance** in centimetres, using a ZED stereo camera together with YOLO11.
+Real-time measurement of object **width, height, depth and distance** in centimetres, using a ZED X stereo camera together with YOLO11 on an NVIDIA Jetson AGX Orin.
 
-Part of a thesis project on accurate real-time 3D object measurement.
+
 
 ---
 
@@ -64,6 +64,22 @@ The first two both read dimensions from the SDK's fitted 3D box and differ only 
 
 ---
 
+## Results
+
+Headline findings from the thesis evaluation, measured on the Jetson AGX Orin with the ZED X at HD1080 and `NEURAL` depth:
+
+| | |
+|---|---|
+| Depth error | reduced from **13.93 cm to 1.64 cm** by MAD outlier filtering |
+| Width MAE | reduced from **0.96 cm to 0.68 cm** by the perspective correction |
+| Overall | sub-centimetre accuracy for most dimensional measurements |
+| vs. baseline | segmentation outperforms the bounding-box baseline, particularly on **thin and irregular objects** |
+
+
+
+
+---
+
 ## Project Status
 
 The **bounding-box** and **segmentation** scripts are the two approaches the thesis work is based on. Both have been run and used to collect measurements.
@@ -118,13 +134,17 @@ Read the one matching the approach you want to run.
 
 ## Hardware Requirements
 
+The platform this work was developed and evaluated on:
+
 | | |
 |---|---|
-| Camera | ZED X stereo camera |
-| GPU | NVIDIA GPU with CUDA support — required for `NEURAL` depth mode and YOLO11 inference |
-| Connection | USB 3.0 |
+| Compute | NVIDIA Jetson AGX Orin — 12-core Arm Cortex-A78AE CPU, Ampere GPU, 32 GB unified LPDDR5 |
+| Camera | Stereolabs ZED X — global-shutter CMOS, 120 mm stereo baseline |
+| Interface | ZED Link Capture Card Quad (GMSL2) |
 
-A CUDA-capable NVIDIA GPU is not optional. The ZED SDK's `NEURAL` depth mode will not run without one.
+The ZED X connects over **GMSL2** through the ZED Link Capture Card Quad, not USB. Experiments were run in MAXN power mode (60 W) to keep clock frequencies — and therefore latency measurements — consistent.
+
+A CUDA-capable NVIDIA GPU is not optional: the ZED SDK's `NEURAL` depth mode and YOLO11 inference both require one. The code also runs on a desktop NVIDIA GPU, which exposes the same CUDA programming model — that is where preliminary development was done.
 
 ---
 
@@ -132,9 +152,9 @@ A CUDA-capable NVIDIA GPU is not optional. The ZED SDK's `NEURAL` depth mode wil
 
 | | |
 |---|---|
-| Python | ≥ 3.8 |
-| ZED SDK | ≥ 4.0 — provides the `pyzed` Python module |
-| CUDA | ≥ 11.x |
+| OS | Ubuntu 22.04 LTS (ARM64), under **JetPack 6.1** on the Jetson |
+| ZED SDK | provides the `pyzed` Python module, neural depth and point-cloud retrieval |
+| GPU libraries | CUDA, cuDNN and TensorRT — supplied by JetPack |
 
 Python packages:
 
@@ -144,9 +164,10 @@ pip install opencv-python numpy ultralytics openpyxl
 
 | Package | Used for |
 |---|---|
-| `opencv-python` | image handling and the on-screen overlay |
-| `numpy` | point cloud and measurement maths |
-| `ultralytics` | YOLO11 detection and segmentation |
+| `opencv-python` (4.x) | mask resampling and on-screen visualisation |
+| `numpy` | vectorised point-cloud and measurement operations |
+| `ultralytics` | loading and inference of YOLO11n / YOLO11n-seg |
+| `torch` (CUDA) | inference backend used by Ultralytics |
 | `openpyxl` | Excel logging |
 
 The ZED SDK must be installed separately from [stereolabs.com](https://www.stereolabs.com/developers/release/) — `pyzed` is not available through pip.
