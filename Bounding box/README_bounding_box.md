@@ -194,12 +194,3 @@ Each detected object is drawn with:
 - FPS counter (top-right)
 
 Box colour: **green** = tracking OK · **orange** = tracking lost.
-
----
-
-## References
-
-- Hartley, R., & Zisserman, A. (2004). *Multiple View Geometry in Computer Vision*. Cambridge University Press.
-- Mousavian, A., Anguelov, D., Flynn, J., & Košecká, J. (2017). 3D Bounding Box Estimation Using Deep Learning and Geometry. *CVPR*. https://doi.org/10.1109/CVPR.2017.597
-- Ultralytics. (2024). *YOLO11*. https://docs.ultralytics.com/models/yolo11/
-- Stereolabs ZED SDK Docs — https://www.stereolabs.com/docs/object-detection/

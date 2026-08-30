@@ -1,20 +1,31 @@
 # Object Dimension Measurement with a ZED Stereo Camera
 
-Real-time 3D measurement of object **width, height, depth and distance** in centimetres, using a ZED stereo camera and YOLO11 — with a geometric correction for the perspective distortion that inflates measurements of off-centre objects.
+Real-time measurement of object **width, height, depth and distance** in centimetres, using a ZED stereo camera together with YOLO11.
 
 Part of a thesis project on accurate real-time 3D object measurement.
 
 ---
 
-## The Problem
+## About This Project
 
-A stereo camera gives you depth, and YOLO tells you where the object is. Combining them is easy. Getting a *trustworthy number* out of them is not.
+This project performs **custom object detection** — the detection model is chosen to match the objects that need to be measured, rather than being fixed to a preset list of classes.
 
-Axis-aligned 3D bounding boxes grow when an object is not directly in front of the lens. This is not depth noise — it is geometry. An object viewed at an angle needs a larger axis-aligned box to contain it, the same way a tilted book takes up more shelf space than one sitting flat.
+It combines two things:
 
-Measured on this setup: an object 50 cm off-centre at 50 cm depth reported **45 % wider** than the identical object at the centre of the frame.
+- **YOLO11** detects the object and tells you which pixels belong to it.
+- **The ZED stereo camera** provides depth, giving the real-world 3D coordinate of every pixel.
 
-## The Correction
+Combining the two makes it possible to calculate an object's real dimensions in centimetres, without contact and without a reference marker in the scene. A geometric correction is then applied, because objects that are not directly in front of the lens otherwise measure larger than they really are.
+
+**CUDA is used** for both parts of the pipeline — the ZED SDK's `NEURAL` depth mode and YOLO11 inference both run on the GPU, which is what makes real-time operation possible.
+
+Measurements are logged to Excel during the run, so results can be analysed statistically instead of being read off the screen.
+
+---
+
+## The Correction Applied
+
+Axis-aligned 3D bounding boxes grow when an object is not directly in front of the lens. This is geometry, not depth noise — an object viewed at an angle needs a larger axis-aligned box to contain it, the same way a tilted book takes up more shelf space than one sitting flat.
 
 ```
 θx = atan2(|X|, |Z|)              # horizontal viewing angle
@@ -24,48 +35,74 @@ corrected_width  = raw_width  × cos(θx)
 corrected_height = raw_height × cos(θy)
 ```
 
-Both scripts apply this identically, and both log the **raw and corrected values side by side** so the effect can be quantified rather than assumed.
+Both scripts apply this identically, and both log the **raw and corrected values side by side**, so the size of the correction is visible in the results.
 
 ---
 
 ## Two Approaches
 
-This repository implements the measurement two different ways, so they can be compared against each other.
+The measurement is implemented two different ways so they can be compared.
 
 | | **Bounding Box** | **Segmentation** |
 |---|---|---|
 | Folder | [`Bounding box/`](./Bounding%20box) | [`Segmentation/`](./Segmentation) |
 | Model | `yolo11n.pt` (detection) | `yolo11n-seg.pt` (segmentation) |
 | Measures from | ZED SDK's fitted 3D box | 3D points inside the object mask |
-| Detection route | YOLO in Python → `ingest_custom_box_objects()` → `CUSTOM_BOX_OBJECTS` | YOLO masks → point-cloud boolean indexing |
 | Tracking | ZED SDK positional tracking | ByteTrack / BoT-SORT |
 | Outlier handling | Dimension validity gate (0.01–1.5 m) | MAD depth filtering |
-| Distance | Euclidean to centroid + Z-axis depth | Front-surface + centroid |
-| Best for | Speed, box-shaped objects | Irregular shapes, tighter fit |
+| Distance reported | Euclidean to centroid + Z-axis depth | Front-surface + centroid |
 
-**Bounding box** is faster and simpler — the SDK does the 3D fitting. It inherits the SDK's assumption that objects are box-shaped.
+**Bounding box** is faster and simpler, since the ZED SDK does the 3D fitting. It works on the assumption that objects are box-shaped.
 
-**Segmentation** selects only the points genuinely on the object, so it fits irregular shapes far more tightly. It costs more per frame and depends on mask quality.
+**Segmentation** uses only the points genuinely on the object, so it fits irregular shapes more tightly. It costs more per frame and depends on the quality of the mask.
 
 ---
 
-## Requirements
+## Detailed Documentation
 
-**Hardware**
+Each folder has its own README covering that script's pipeline, arguments, camera configuration and Excel output in full:
 
-- ZED X camera
-- NVIDIA GPU (required for `NEURAL` depth mode)
-- USB 3.0
+- **[`Bounding box/README_bounding_box.md`](./Bounding%20box/README_bounding_box.md)** — the bounding-box script
+- **[`Segmentation/README_segmentation.md`](./Segmentation/README_segmentation.md)** — the segmentation (mask) script
 
-**Software**
+Read the one matching the approach you want to run.
 
-- Python ≥ 3.8
-- [ZED SDK ≥ 4.0](https://www.stereolabs.com/developers/release/) — provides `pyzed`
-- CUDA ≥ 11.x
+---
+
+## Hardware Requirements
+
+| | |
+|---|---|
+| Camera | ZED X stereo camera |
+| GPU | NVIDIA GPU with CUDA support — required for `NEURAL` depth mode and YOLO11 inference |
+| Connection | USB 3.0 |
+
+A CUDA-capable NVIDIA GPU is not optional. The ZED SDK's `NEURAL` depth mode will not run without one.
+
+---
+
+## Software Requirements
+
+| | |
+|---|---|
+| Python | ≥ 3.8 |
+| ZED SDK | ≥ 4.0 — provides the `pyzed` Python module |
+| CUDA | ≥ 11.x |
+
+Python packages:
 
 ```bash
 pip install opencv-python numpy ultralytics openpyxl
 ```
+
+| Package | Used for |
+|---|---|
+| `opencv-python` | image handling and the on-screen overlay |
+| `numpy` | point cloud and measurement maths |
+| `ultralytics` | YOLO11 detection and segmentation |
+| `openpyxl` | Excel logging |
+
+The ZED SDK must be installed separately from [stereolabs.com](https://www.stereolabs.com/developers/release/) — `pyzed` is not available through pip.
 
 ---
 
@@ -77,7 +114,7 @@ cd object_dimension_measurement
 pip install opencv-python numpy ultralytics openpyxl
 ```
 
-Ultralytics downloads the default model on first run. The ZED SDK must be installed separately — `pyzed` is not available through pip.
+Ultralytics downloads the default YOLO11 model automatically on first run.
 
 ---
 
@@ -91,29 +128,37 @@ python "Bounding box/bounding_box.py" --model yolo11n.pt
 python Segmentation/segmentation.py --model yolo11n-seg.pt
 ```
 
-Each run writes a timestamped Excel workbook to the working directory.
+Each run writes a timestamped Excel workbook to the working directory. See the folder READMEs for the full argument list.
 
 ---
 
 ## Measurement Output
 
-Both scripts log every detection of every frame to Excel, so measurements can be analysed statistically instead of read off the screen. Workbooks autosave every N frames (`--save-every`), so a crash or an unplugged camera does not cost you the session.
+Both scripts log every detection of every frame to Excel. Workbooks autosave every N frames (`--save-every`), so an interrupted session does not lose its data.
 
 ```
 Session Info    run configuration, model, frame and detection counts
-Detections      one row per detection per frame — raw + corrected, positions,
-                distances, correction factors, viewing angles
+Detections      one row per detection per frame — raw and corrected values,
+                positions, distances, correction factors, viewing angles
 Summary         aggregated statistics
 ```
 
-The bounding-box script additionally splits detections into **one sheet per Track ID** (`ID3_cup`, `ID7_bottle`), and its summary reports **Mean / MAE / STD** per track:
+The bounding-box script additionally writes **one sheet per Track ID** (`ID3_cup`, `ID7_bottle`), so each object's measurement history is kept separate, and reports **Mean / MAE / STD** per track:
 
 ```
-MAE = mean( |xi − mean(x)| )     measurement stability — how repeatable
-STD = sqrt( mean( (xi − mean(x))² ) )   spread — more sensitive to outliers
+MAE = mean( |xi − mean(x)| )              measurement stability
+STD = sqrt( mean( (xi − mean(x))² ) )     spread, more affected by outliers
 ```
 
-MAE is the more useful number for repeatability, since it is not dominated by a single bad frame. Both are reported so they can be compared.
+MAE is the more useful repeatability figure, since a single bad frame moves it far less than it moves STD. Both are reported so they can be compared.
+
+---
+
+## Using Your Own Model
+
+Neither script is tied to a fixed set of classes. Point `--model` at any YOLO11 checkpoint trained on your own objects and the measurement pipeline works unchanged — nothing after detection depends on which classes the model knows.
+
+If only certain objects matter for your application, train or fine-tune a YOLO11 model on those classes, replace the model file, and the rest of the pipeline runs as-is.
 
 ---
 
@@ -129,24 +174,3 @@ object_dimension_measurement/
     ├── segmentation.py            mask → point cloud + perspective correction
     └── README_segmentation.md
 ```
-
-Each folder's README covers that script's pipeline, arguments and Excel schema in detail.
-
----
-
-## Using Your Own Model
-
-Neither script is tied to COCO. Point `--model` at any YOLO11 checkpoint trained on your own classes and the measurement pipeline works unchanged — nothing downstream depends on which classes the model knows.
-
-For a construction site where only workers and equipment matter, fine-tune a model on those classes, swap the file, and the full pipeline runs as-is.
-
----
-
-## References
-
-- Hartley, R., & Zisserman, A. (2004). *Multiple View Geometry in Computer Vision*. Cambridge University Press.
-- Mousavian, A., Anguelov, D., Flynn, J., & Košecká, J. (2017). 3D Bounding Box Estimation Using Deep Learning and Geometry. *CVPR*. https://doi.org/10.1109/CVPR.2017.597
-- Hampel, F. R. (1974). The influence curve and its role in robust estimation. *Journal of the American Statistical Association*, 69(346), 383–393.
-- Zhang, Y. et al. (2022). ByteTrack: Multi-Object Tracking by Associating Every Detection Box. *ECCV*. https://doi.org/10.1007/978-3-031-20047-2_1
-- Ultralytics. (2024). *YOLO11*. https://docs.ultralytics.com/models/yolo11/
-- Stereolabs ZED SDK Documentation — https://www.stereolabs.com/docs/object-detection/
