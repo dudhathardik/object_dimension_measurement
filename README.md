@@ -35,6 +35,8 @@ corrected_width  = raw_width  × cos(θx)
 corrected_height = raw_height × cos(θy)
 ```
 
+**Example:** If the raw width is 40 cm and the horizontal viewing angle is 30°, the corrected width is 40 cm × cos(30°) ≈ **34.64 cm**.
+
 Both scripts apply this identically, and both log the **raw and corrected values side by side**, so the size of the correction is visible in the results.
 
 ---
